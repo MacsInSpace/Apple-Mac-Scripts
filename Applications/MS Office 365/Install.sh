@@ -1,26 +1,36 @@
 #!/bin/bash
 # =============================================================================
-# Microsoft Office 365 Installer (postflight)
+# Microsoft Office 365 Installer (postflight / Jamf script)
 # =============================================================================
-# Run direct with
+# Run direct with:
+#   sudo bash < <(curl -Ls https://raw.githubusercontent.com/MacsInSpace/Apple-Mac-Scripts/refs/heads/main/Applications/MS%20Office%20365/Install.sh)
 #
-# sudo bash < <(curl -Ls https://raw.githubusercontent.com/MacsInSpace/Apple-Mac-Scripts/refs/heads/main/Applications/MS%20Office%20365/Install.sh)
-#
-#	Bundle the following in your .pkg payload at /private/var/tmp/ms_office_install:
-#   Microsoft_Office_LTSC_2024_VL_Serializer.pkg  (for macOS 14+ / Office 365)
-#   Microsoft_Office_LTSC_2021_VL_Serializer.pkg  (for macOS 11-13 / Office 16.88-16.101)
+# Bundle the following in your .pkg payload at /private/var/tmp/ms_office_install:
+#   Microsoft_Office_LTSC_2024_VL_Serializer.pkg  (for macOS 15+ / Office 365)
+#   Microsoft_Office_LTSC_2021_VL_Serializer.pkg  (for macOS 11-14 / legacy builds)
 #
 # Notification: SwiftDialog (installed automatically if not present)
 #   Falls back to silent/log-only if no console user (DEP/no loginwindow)
 #
 # OS version matrix:
-#   macOS 14+ Sonoma and later  -> latest Office 365 via Microsoft linkid
-#   macOS 13  Ventura           -> Office 16.101.25091314 (last supported build)
-#   macOS 12  Monterey          -> Office 16.88.24081116  (last supported build)
-#   macOS 11  Big Sur          -> Office 16.77  (last supported build)
+#   macOS 15+ Sequoia and later  -> latest Office 365 via Microsoft linkid
+#   macOS 14  Sonoma             -> SONOMA_LAST_VERSION  (last compatible build)
+#   macOS 13  Ventura            -> VENTURA_LAST_VERSION (last compatible build)
+#   macOS 12  Monterey           -> MONTEREY_LAST_VERSION (last compatible build)
+#   macOS 11  Big Sur            -> BIGSUR_LAST_VERSION  (last compatible build)
 #   macOS 10  Catalina and older -> unsupported, exits cleanly
 #
-# Microsoft stable linkids (macOS 14+ only):
+# When Microsoft bumps the minimum OS requirement again:
+#   1. Update the relevant _LAST_VERSION variable below
+#   2. Add a new elif block for the newly-dropped OS using get_url_for_version()
+#   3. Bump the top-level >= threshold accordingly
+#
+# All legacy version URLs are resolved dynamically from the MOFA history feed:
+#   https://github.com/cocopuff2u/MOFA
+# If a version drops out of that feed, update the variable to the latest
+# patch still present, or fall back to a hardcoded CDN URL.
+#
+# Microsoft stable linkids (macOS 15+ only):
 #   525133  = Standard installer (without Teams)
 #   2009112 = BusinessPro installer (with Teams)
 #
@@ -45,27 +55,33 @@ TEAMS_PROMPT_TIMEOUT=15
 
 WORK_DIR="/private/var/tmp/ms_office_install"
 
-# Serializer source - set to a stable URL or a local path
-# Local path example:  "$WORK_DIR/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
-# URL example:         "https://yourserver.example.com/pkgs/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
-# https://github.com/MacsInSpace/Apple-Mac-Scripts/raw/refs/heads/main/Applications/MS%20Office%20365/support/serializer/Microsoft_Office_LTSC_2024_VL_Serializer.pkg
-# Serializer sources: prefer bundled pkgs in WORK_DIR, else download from GitLab
-SERIALIZER_2024_LOCAL_SRC="$WORK_DIR/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
-SERIALIZER_2021_LOCAL_SRC="$WORK_DIR/Microsoft_Office_LTSC_2021_VL_Serializer.pkg"
+# Last Office build supporting each legacy OS.
+# Update these when Microsoft bumps the minimum OS requirement, or if
+# a version drops out of the MOFA history feed.
+# Check current feed entries with:
+#   curl -LSs https://raw.githubusercontent.com/cocopuff2u/MOFA/main/latest_raw_files/macos_standalone_update_history.json \
+#       | grep '"version"'
+SONOMA_LAST_VERSION="16.113"
+VENTURA_LAST_VERSION="16.101.3"
+MONTEREY_LAST_VERSION="16.88.1"
+BIGSUR_LAST_VERSION="16.77.1"
 
-SERIALIZER_2024_WEB_SRC="https://github.com/MacsInSpace/Apple-Mac-Scripts/raw/refs/heads/main/Applications/MS%20Office%20365/support/serializer/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
-SERIALIZER_2021_WEB_SRC="https://github.com/MacsInSpace/Apple-Mac-Scripts/raw/refs/heads/main/Applications/MS%20Office%20365/support/serializer/Microsoft_Office_LTSC_2021_VL_Serializer.pkg"
+# Serializer sources — prefer bundled pkgs in WORK_DIR, else download from GitHub
+SERIALIZER_2024_LOCAL="$WORK_DIR/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
+SERIALIZER_2021_LOCAL="$WORK_DIR/Microsoft_Office_LTSC_2021_VL_Serializer.pkg"
+SERIALIZER_2024_WEB="https://github.com/MacsInSpace/Apple-Mac-Scripts/raw/refs/heads/main/Applications/MS%20Office%20365/support/serializer/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
+SERIALIZER_2021_WEB="https://github.com/MacsInSpace/Apple-Mac-Scripts/raw/refs/heads/main/Applications/MS%20Office%20365/support/serializer/Microsoft_Office_LTSC_2021_VL_Serializer.pkg"
 
-if [[ -f "$SERIALIZER_2024_LOCAL_SRC" ]]; then
-    SERIALIZER_2024_SRC="$SERIALIZER_2024_LOCAL_SRC"
+if [[ -f "$SERIALIZER_2024_LOCAL" ]]; then
+    SERIALIZER_2024_SRC="$SERIALIZER_2024_LOCAL"
 else
-    SERIALIZER_2024_SRC="$SERIALIZER_2024_WEB_SRC"
+    SERIALIZER_2024_SRC="$SERIALIZER_2024_WEB"
 fi
 
-if [[ -f "$SERIALIZER_2021_LOCAL_SRC" ]]; then
-    SERIALIZER_2021_SRC="$SERIALIZER_2021_LOCAL_SRC"
+if [[ -f "$SERIALIZER_2021_LOCAL" ]]; then
+    SERIALIZER_2021_SRC="$SERIALIZER_2021_LOCAL"
 else
-    SERIALIZER_2021_SRC="$SERIALIZER_2021_WEB_SRC"
+    SERIALIZER_2021_SRC="$SERIALIZER_2021_WEB"
 fi
 
 OFFICE_PKG="$WORK_DIR/Office.pkg"
@@ -77,9 +93,9 @@ INCLUDE_TEAMS="$INCLUDE_TEAMS_DEFAULT"
 SERIALIZER=""
 FULL_VERSION_URL=""
 VERSION=""
+CONTENT_LENGTH=0
 
 # Icon for SwiftDialog
-# Replace with a local path if you bundle an icon in your pkg payload
 DIALOG_ICON="https://raw.githubusercontent.com/MacsInSpace/Apple-Mac-Scripts/refs/heads/main/Applications/MS%20Office%20365/support/icon.png"
 
 # --- Detect logged-in console user -------------------------------------------
@@ -181,10 +197,6 @@ notify() {
 }
 
 # --- Teams pre-flight prompt -------------------------------------------------
-# If ALLOW_TEAMS_OVERRIDE is false, always use INCLUDE_TEAMS_DEFAULT silently.
-# If true and a user is present, show a SwiftDialog checkbox prompt with a
-#   countdown timer - auto-dismisses and uses INCLUDE_TEAMS_DEFAULT on timeout.
-# If true but no user present, fall back to INCLUDE_TEAMS_DEFAULT silently.
 prompt_teams() {
     if [[ "$ALLOW_TEAMS_OVERRIDE" != true ]]; then
         echo "INFO: Teams override disabled - using default: INCLUDE_TEAMS=$INCLUDE_TEAMS_DEFAULT" >&2
@@ -198,7 +210,6 @@ prompt_teams() {
         return 0
     fi
 
-    # Pre-tick the checkbox to match the default
     local checkbox_flag=""
     [[ "$INCLUDE_TEAMS_DEFAULT" == true ]] && checkbox_flag=",checked"
 
@@ -220,7 +231,6 @@ prompt_teams() {
         --json \
         2>/dev/null) || true
 
-    # Handle cancel - timeout will not trigger this, only explicit cancel click
     local button
     button=$(echo "$result" | grep -o '"termination reason" *: *"[^"]*"' \
         | grep -o '[^"]*"$' | tr -d '"') || true
@@ -230,7 +240,6 @@ prompt_teams() {
         exit 0
     fi
 
-    # Parse Teams checkbox - on timeout this reflects the default checked state
     local teams_checked
     teams_checked=$(echo "$result" \
         | grep -o '"Include Microsoft Teams" *: *[^,}]*' \
@@ -246,58 +255,112 @@ prompt_teams() {
     echo "INFO: User selected INCLUDE_TEAMS=$INCLUDE_TEAMS" >&2
 }
 
-# --- Human-readable byte sizes (integer MB, for progress text) ---------------
+# --- Fetch URL for a specific version from MOFA history ----------------------
+# Used for OS versions no longer supported by the latest Office release.
+# Matches on version prefix so "16.101.3" matches "16.101.3 (25100321)".
+get_url_for_version() {
+    local version_prefix="$1"
+    local teams="$2"
+
+    local field
+    [[ "$teams" == true ]] && field="businesspro_suite_download" || field="suite_download"
+
+    local url
+    url=$(curl -LSs \
+        "https://raw.githubusercontent.com/cocopuff2u/MOFA/main/latest_raw_files/macos_standalone_update_history.json" \
+        | grep -A10 "\"version\": \"${version_prefix}" \
+        | grep "\"${field}\"" \
+        | grep -o 'https://[^"]*' \
+        | head -n 1)
+
+    echo "$url"
+}
+
+# --- Human-readable byte sizes -----------------------------------------------
 human_mb() {
     echo "$(( ${1:-0} / 1048576 )) MB"
 }
 
-# --- Download Office pkg with optional SwiftDialog progress ------------------
+# --- Download Office pkg with resume and retry -------------------------------
 download_office_pkg() {
-    local curl_pid bytes msg
+    local attempt=0
+    local max_attempts=5
+    local bytes_before bytes_after
 
     rm -f "$OFFICE_PKG"
 
-    curl -fL \
-        --connect-timeout 10 \
-        --max-time 7200 \
-        --retry 3 \
-        --retry-delay 5 \
-        --retry-connrefused \
-        -o "$OFFICE_PKG" \
-        "$FULL_VERSION_URL" &
-    curl_pid=$!
+    while [[ $attempt -lt $max_attempts ]]; do
+        (( attempt++ )) || true
+        echo "INFO: Download attempt $attempt of $max_attempts" >&2
 
-    while kill -0 "$curl_pid" 2>/dev/null; do
+        local curl_pid bytes msg
+
+        # --continue-at - resumes from current file size on retry
+        # Only added from attempt 2 onwards — first attempt starts fresh
+        local resume_flag=""
+        [[ $attempt -gt 1 && -f "$OFFICE_PKG" ]] && resume_flag="--continue-at -"
+
+        bytes_before=$(stat -f%z "$OFFICE_PKG" 2>/dev/null || echo 0)
+
+        # shellcheck disable=SC2086
+        curl -fL \
+            --connect-timeout 10 \
+            --max-time 7200 \
+            --retry 2 \
+            --retry-delay 5 \
+            --retry-connrefused \
+            $resume_flag \
+            -o "$OFFICE_PKG" \
+            "$FULL_VERSION_URL" &
+        curl_pid=$!
+
+        while kill -0 "$curl_pid" 2>/dev/null; do
+            sleep 10
+            bytes=$(stat -f%z "$OFFICE_PKG" 2>/dev/null || echo 0)
+
+            if [[ -n "${CONTENT_LENGTH//[[:space:]]/}" && "${CONTENT_LENGTH//[[:space:]]/}" -gt 0 ]]; then
+                pct=$(awk -v b="$bytes" -v t="${CONTENT_LENGTH//[[:space:]]/}" \
+                    'BEGIN { if (t > 0) printf "%d", (b * 100) / t; else print 0 }')
+                msg="Downloading Office $VERSION... $(human_mb "$bytes") / $(human_mb "$CONTENT_LENGTH") (${pct}%)"
+            else
+                msg="Downloading Office $VERSION... $(human_mb "$bytes")"
+            fi
+
+            echo "INFO: $msg" >&2
+
+            if [[ -n "$DIALOG_PID" ]] && kill -0 "$DIALOG_PID" 2>/dev/null; then
+                dialog_update "progresstext: $msg"
+            fi
+        done
+
+        if wait "$curl_pid"; then
+            if [[ -s "$OFFICE_PKG" ]]; then
+                echo "INFO: Download complete" >&2
+                return 0
+            else
+                echo "ERROR: Downloaded file is empty" >&2
+                rm -f "$OFFICE_PKG"
+                return 1
+            fi
+        fi
+
+        # curl failed — check if we made any progress
+        bytes_after=$(stat -f%z "$OFFICE_PKG" 2>/dev/null || echo 0)
+        echo "WARNING: Download interrupted at $(human_mb "$bytes_after") — retrying in 10 seconds..." >&2
+
+        # If no progress was made the CDN may have rejected the range request
+        # wipe the partial file and start fresh next attempt
+        if [[ "$bytes_after" -le "$bytes_before" ]]; then
+            echo "WARNING: No progress made - will restart download" >&2
+            rm -f "$OFFICE_PKG"
+        fi
+
         sleep 10
-        bytes=$(stat -f%z "$OFFICE_PKG" 2>/dev/null || echo 0)
-
-        if [[ -n "${CONTENT_LENGTH//[[:space:]]/}" && "${CONTENT_LENGTH//[[:space:]]/}" -gt 0 ]]; then
-            pct=$(awk -v b="$bytes" -v t="${CONTENT_LENGTH//[[:space:]]/}" \
-                'BEGIN { if (t > 0) printf "%d", (b * 100) / t; else print 0 }')
-            msg="Downloading Office $VERSION... $(human_mb "$bytes") / $(human_mb "$CONTENT_LENGTH") (${pct}%)"
-        else
-            msg="Downloading Office $VERSION $(human_mb "$bytes")"
-        fi
-
-        echo "INFO: $msg" >&2
-
-        if [[ -n "$DIALOG_PID" ]] && kill -0 "$DIALOG_PID" 2>/dev/null; then
-            dialog_update "progresstext: $msg"
-        fi
     done
 
-    if ! wait "$curl_pid"; then
-        echo "ERROR: Download failed for $FULL_VERSION_URL" >&2
-        rm -f "$OFFICE_PKG"
-        return 1
-    fi
-
-    if [[ ! -s "$OFFICE_PKG" ]]; then
-        echo "ERROR: Downloaded file is missing or empty" >&2
-        return 1
-    fi
-
-    return 0
+    echo "ERROR: Download failed after $max_attempts attempts" >&2
+    rm -f "$OFFICE_PKG"
+    return 1
 }
 
 # --- Serializer fetch --------------------------------------------------------
@@ -319,6 +382,85 @@ fetch_serializer() {
         echo "INFO: Serializer not found at $src - skipping" >&2
         return 1
     fi
+}
+
+# --- Overlay detection -------------------------------------------------------
+# Returns true if a fullscreen enrolment overlay is running that would
+# block osascript dialogs. SwiftDialog (Dialog) is intentionally excluded
+# as we launch it ourselves and it does not block osascript.
+is_overlay_running() {
+    pgrep -x "DEPNotify" &>/dev/null || \
+    pgrep -x "JamfSetupManager" &>/dev/null || \
+    pgrep -x "IBM Notifier" &>/dev/null
+}
+
+# --- Quit Office apps gracefully then force ----------------------------------
+OFFICE_APPS=(
+    "Microsoft Word"
+    "Microsoft Excel"
+    "Microsoft PowerPoint"
+    "Microsoft Outlook"
+    "Microsoft Teams"
+    "Microsoft OneNote"
+)
+
+quit_office_apps() {
+    local running=()
+
+    for app in "${OFFICE_APPS[@]}"; do
+        if pgrep -ix "$app" &>/dev/null; then
+            running+=("$app")
+        fi
+    done
+
+    [[ ${#running[@]} -eq 0 ]] && return 0
+
+    # Show close prompt only if user is present AND no fullscreen overlay
+    if has_user && ! is_overlay_running; then
+        APP_LIST=$(printf '• %s\n' "${running[@]}")
+        dialog_update "progresstext: Waiting for you to close Office apps..."
+
+        /usr/bin/osascript <<EOF
+display dialog "The following Microsoft apps are open and must be closed before installation:
+
+${APP_LIST}
+
+Please save your work and quit them, then click OK to continue." \
+    buttons {"OK"} default button "OK" \
+    with title "Microsoft Office Installer"
+EOF
+    else
+        echo "INFO: Overlay active or no console user - skipping close prompt, quitting silently" >&2
+    fi
+
+    # Graceful quit via osascript
+    for app in "${running[@]}"; do
+        echo "INFO: Requesting graceful quit of $app" >&2
+        /usr/bin/osascript -e "tell application \"$app\" to quit" &>/dev/null || true
+    done
+
+    # Wait up to 15 seconds for graceful close
+    local wait=0
+    while [[ $wait -lt 15 ]]; do
+        local still_running=false
+        for app in "${running[@]}"; do
+            if pgrep -ix "$app" &>/dev/null; then
+                still_running=true
+                break
+            fi
+        done
+        [[ "$still_running" == false ]] && break
+        sleep 1
+        (( wait++ ))
+    done
+
+    # Force kill anything still open
+    for app in "${running[@]}"; do
+        if pgrep -ix "$app" &>/dev/null; then
+            echo "INFO: Force killing $app" >&2
+            pkill -9 -ix "$app" &>/dev/null || true
+        fi
+    done
 }
 
 # --- Cleanup on exit (success or failure) ------------------------------------
@@ -360,98 +502,20 @@ if ! /usr/bin/nc -z "$CONNECTIVITY_HOST" 443 &>/dev/null; then
     exit 1
 fi
 
-# --- Prompt to close Office apps (console user only) -------------------------
-OFFICE_APPS=(
-    "Microsoft Word"
-    "Microsoft Excel"
-    "Microsoft PowerPoint"
-    "Microsoft Outlook"
-    "Microsoft Teams"
-    "Microsoft OneNote"
-)
-is_overlay_running() {
-    pgrep -x "DEPNotify" &>/dev/null || \
-#    pgrep -x "Dialog" &>/dev/null || \ # We run this when theres a user... derp
-    pgrep -x "JamfSetupManager" &>/dev/null || \
-    pgrep -x "IBM Notifier" &>/dev/null
-}
-
-quit_office_apps() {
-    local running=()
-
-    for app in "${OFFICE_APPS[@]}"; do
-        if pgrep -ix "$app" &>/dev/null; then
-            running+=("$app")
-        fi
-    done
-
-    [[ ${#running[@]} -eq 0 ]] && return 0
-
-    # Show close prompt only if user is present AND DEPNotify / Dialog is not running
-    # Overlay runs fullscreen during enrolment and will block any dialog
-    if has_user && ! is_overlay_running; then
-    # show dialog
-        APP_LIST=$(printf '• %s\n' "${running[@]}")
-        dialog_update "progresstext: Waiting for you to close Office apps…"
-
-        /usr/bin/osascript <<EOF
-display dialog "The following Microsoft apps are open and must be closed before installation:
-
-${APP_LIST}
-
-Please save your work and quit them, then click OK to continue." \
-    buttons {"OK"} default button "OK" \
-    with title "Microsoft Office Installer"
-EOF
-    else
-        echo "INFO: DEPNotify active or no console user — skipping close prompt, quitting silently" >&2
-    fi
-
-    # Graceful quit via osascript
-    for app in "${running[@]}"; do
-        echo "INFO: Requesting graceful quit of $app" >&2
-        /usr/bin/osascript -e "tell application \"$app\" to quit" &>/dev/null || true
-    done
-
-    # Wait up to 15 seconds for graceful close
-    local wait=0
-    while [[ $wait -lt 15 ]]; do
-        local still_running=false
-        for app in "${running[@]}"; do
-            if pgrep -ix "$app" &>/dev/null; then
-                still_running=true
-                break
-            fi
-        done
-        [[ "$still_running" == false ]] && break
-        sleep 1
-        (( wait++ ))
-    done
-
-    # Force kill anything still open
-    for app in "${running[@]}"; do
-        if pgrep -ix "$app" &>/dev/null; then
-            echo "INFO: Force killing $app" >&2
-            pkill -9 -ix "$app" &>/dev/null || true
-        fi
-    done
-}
-
+# --- Quit any running Office apps --------------------------------------------
 quit_office_apps
 
 # --- Determine OS version and set download URL and serializer ----------------
 OS_MAJOR=$(sw_vers -productVersion | cut -d. -f1)
 
-# macOS 14+ -----------------------------------------------
-if [[ "$OS_MAJOR" -ge 14 ]]; then
-    # macOS 14 Sonoma and later - latest Office 365
+# macOS 15+ Sequoia and later -------------------------------------------------
+if [[ "$OS_MAJOR" -ge 15 ]]; then
     notify "Checking for latest Office version..." 2
     if [[ "$INCLUDE_TEAMS" == true ]]; then
         LINKID="2009112"    # BusinessPro (with Teams)
     else
         LINKID="525133"     # Standard (without Teams)
     fi
-    # HEAD only - a GET here would download the full ~3 GB pkg just to resolve the URL
     FULL_VERSION_URL=$(curl -fsSLI \
         --connect-timeout 5 \
         --max-time 20 \
@@ -464,43 +528,49 @@ if [[ "$OS_MAJOR" -ge 14 ]]; then
     fi
     SERIALIZER="$SERIALIZER_2024_SRC"
 
-# macOS 13 Ventura ----------------------------------------
+# macOS 14 Sonoma -------------------------------------------------------------
+elif [[ "$OS_MAJOR" -eq 14 ]]; then
+    notify "macOS Sonoma detected - using last compatible Office version..." 2
+    FULL_VERSION_URL=$(get_url_for_version "$SONOMA_LAST_VERSION" "$INCLUDE_TEAMS")
+    if [[ -z "$FULL_VERSION_URL" ]]; then
+        echo "ERROR: Could not resolve Office URL for version $SONOMA_LAST_VERSION from MOFA history" >&2
+        exit 1
+    fi
+    SERIALIZER="$SERIALIZER_2024_SRC"
+
+# macOS 13 Ventura ------------------------------------------------------------
 elif [[ "$OS_MAJOR" -eq 13 ]]; then
-    # macOS 13 Ventura - last supported build is 16.101
     notify "macOS Ventura detected - using last compatible Office version..." 2
-    if [[ "$INCLUDE_TEAMS" == true ]]; then
-        FULL_VERSION_URL="https://officecdn.microsoft.com/pr/C1297A47-86C4-4C1F-97FA-950631F94777/MacAutoupdate/Microsoft_365_and_Office_16.101.25091314_BusinessPro_Installer.pkg"
-    else
-        FULL_VERSION_URL="https://officecdn.microsoft.com/pr/C1297A47-86C4-4C1F-97FA-950631F94777/MacAutoupdate/Microsoft_365_and_Office_16.101.25091314_Installer.pkg"
+    FULL_VERSION_URL=$(get_url_for_version "$VENTURA_LAST_VERSION" "$INCLUDE_TEAMS")
+    if [[ -z "$FULL_VERSION_URL" ]]; then
+        echo "ERROR: Could not resolve Office URL for version $VENTURA_LAST_VERSION from MOFA history" >&2
+        exit 1
     fi
     SERIALIZER="$SERIALIZER_2021_SRC"
 
-# macOS 12 Monterey ---------------------------------------
+# macOS 12 Monterey -----------------------------------------------------------
 elif [[ "$OS_MAJOR" -eq 12 ]]; then
-    # macOS 12 Monterey - last supported build is 16.88
     notify "macOS Monterey detected - using last compatible Office version..." 2
-    if [[ "$INCLUDE_TEAMS" == true ]]; then
-        FULL_VERSION_URL="https://officecdn.microsoft.com/pr/C1297A47-86C4-4C1F-97FA-950631F94777/MacAutoupdate/Microsoft_365_and_Office_16.88.24081116_BusinessPro_Installer.pkg"
-    else
-        FULL_VERSION_URL="https://officecdn.microsoft.com/pr/C1297A47-86C4-4C1F-97FA-950631F94777/MacAutoupdate/Microsoft_365_and_Office_16.88.24081116_Installer.pkg"
+    FULL_VERSION_URL=$(get_url_for_version "$MONTEREY_LAST_VERSION" "$INCLUDE_TEAMS")
+    if [[ -z "$FULL_VERSION_URL" ]]; then
+        echo "ERROR: Could not resolve Office URL for version $MONTEREY_LAST_VERSION from MOFA history" >&2
+        exit 1
     fi
     SERIALIZER="$SERIALIZER_2021_SRC"
 
-# macOS 11 Big Sur ---------------------------------------
+# macOS 11 Big Sur ------------------------------------------------------------
 elif [[ "$OS_MAJOR" -eq 11 ]]; then
-    # macOS 11 Big Sur - last supported build is 16.77
     notify "macOS Big Sur detected - using last compatible Office version..." 2
-    if [[ "$INCLUDE_TEAMS" == true ]]; then
-        FULL_VERSION_URL="https://officecdn.microsoft.com/pr/C1297A47-86C4-4C1F-97FA-950631F94777/MacAutoupdate/Microsoft_365_and_Office_16.77.23091003_BusinessPro_Installer.pkg"
-    else
-        FULL_VERSION_URL="https://officecdn.microsoft.com/pr/C1297A47-86C4-4C1F-97FA-950631F94777/MacAutoupdate/Microsoft_365_and_Office_16.77.23091003_Installer.pkg"
+    FULL_VERSION_URL=$(get_url_for_version "$BIGSUR_LAST_VERSION" "$INCLUDE_TEAMS")
+    if [[ -z "$FULL_VERSION_URL" ]]; then
+        echo "ERROR: Could not resolve Office URL for version $BIGSUR_LAST_VERSION from MOFA history" >&2
+        exit 1
     fi
     SERIALIZER="$SERIALIZER_2021_SRC"
 
-# Unsupported ---------------------------------------------
+# macOS 10 Catalina and older — unsupported -----------------------------------
 else
-	# macOS 10 Catalina and older - unsupported
-	echo "ERROR: macOS $OS_MAJOR is unsupported. Minimum supported version is macOS 11 Big Sur." >&2
+    echo "ERROR: macOS $OS_MAJOR is unsupported. Minimum supported version is macOS 11 Big Sur." >&2
     notify "macOS version is unsupported. Minimum supported version is macOS 11 Big Sur."
     exit 1
 fi
@@ -513,8 +583,7 @@ if [[ -z "$VERSION" ]]; then
     exit 1
 fi
 
-# --- Optional: pkg size for download progress (all OS versions) --------------
-# %{size_download} is 0 on HEAD; parse Content-Length from response headers
+# --- Get content length for download progress --------------------------------
 CONTENT_LENGTH=$(curl -fsSLI \
     --connect-timeout 5 \
     --max-time 20 \
@@ -524,6 +593,7 @@ CONTENT_LENGTH=${CONTENT_LENGTH:-0}
 
 # --- Download ----------------------------------------------------------------
 notify "Downloading Office $VERSION..." 3
+
 if ! download_office_pkg; then
     exit 1
 fi
