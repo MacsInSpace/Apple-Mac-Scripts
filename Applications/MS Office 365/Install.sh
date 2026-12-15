@@ -66,7 +66,7 @@ VENTURA_LAST_VERSION="16.101.3"
 MONTEREY_LAST_VERSION="16.88.1"
 BIGSUR_LAST_VERSION="16.77.1"
 
-# Serializer sources — prefer bundled pkgs in WORK_DIR, else download from GitHub
+# Serializer sources - prefer bundled pkgs in WORK_DIR, else download from GitHub
 SERIALIZER_2024_LOCAL="$WORK_DIR/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
 SERIALIZER_2021_LOCAL="$WORK_DIR/Microsoft_Office_LTSC_2021_VL_Serializer.pkg"
 SERIALIZER_2024_WEB="https://github.com/MacsInSpace/Apple-Mac-Scripts/raw/refs/heads/main/Applications/MS%20Office%20365/support/serializer/Microsoft_Office_LTSC_2024_VL_Serializer.pkg"
@@ -103,7 +103,14 @@ CONSOLE_USER=$(scutil <<< "show State:/Users/ConsoleUser" \
     | awk '/Name :/ && !/loginwindow/ { print $3 }')
 
 has_user() {
-    [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" ]]
+    [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "_mbsetupuser" ]]
+}
+
+# Run a command in the logged-in user's GUI session (Apple Events to their apps
+# and dialogs only work reliably from there, not as root)
+run_as_user() {
+    has_user || return 1
+    launchctl asuser "$(id -u "$CONSOLE_USER")" sudo -u "$CONSOLE_USER" "$@"
 }
 
 # --- SwiftDialog install -----------------------------------------------------
@@ -150,6 +157,7 @@ dialog_update() {
 dialog_start() {
     has_user || return 0
     [[ -x "$DIALOG_BIN" ]] || return 0
+    is_overlay_running && return 0
 
     rm -f "$DIALOG_CMD_FILE"
 
@@ -204,8 +212,8 @@ prompt_teams() {
         return 0
     fi
 
-    if ! has_user || [[ ! -x "$DIALOG_BIN" ]]; then
-        echo "INFO: No console user - using default: INCLUDE_TEAMS=$INCLUDE_TEAMS_DEFAULT" >&2
+    if ! has_user || [[ ! -x "$DIALOG_BIN" ]] || is_overlay_running; then
+        echo "INFO: No console user, no SwiftDialog or enrolment tool on screen - using default: INCLUDE_TEAMS=$INCLUDE_TEAMS_DEFAULT" >&2
         INCLUDE_TEAMS="$INCLUDE_TEAMS_DEFAULT"
         return 0
     fi
@@ -296,7 +304,7 @@ download_office_pkg() {
         local curl_pid bytes msg
 
         # --continue-at - resumes from current file size on retry
-        # Only added from attempt 2 onwards — first attempt starts fresh
+        # Only added from attempt 2 onwards - first attempt starts fresh
         local resume_flag=""
         [[ $attempt -gt 1 && -f "$OFFICE_PKG" ]] && resume_flag="--continue-at -"
 
@@ -344,9 +352,9 @@ download_office_pkg() {
             fi
         fi
 
-        # curl failed — check if we made any progress
+        # curl failed - check if we made any progress
         bytes_after=$(stat -f%z "$OFFICE_PKG" 2>/dev/null || echo 0)
-        echo "WARNING: Download interrupted at $(human_mb "$bytes_after") — retrying in 10 seconds..." >&2
+        echo "WARNING: Download interrupted at $(human_mb "$bytes_after") - retrying in 10 seconds..." >&2
 
         # If no progress was made the CDN may have rejected the range request
         # wipe the partial file and start fresh next attempt
@@ -385,80 +393,107 @@ fetch_serializer() {
 }
 
 # --- Overlay detection -------------------------------------------------------
-# Returns true if a fullscreen enrolment overlay is running that would
-# block osascript dialogs. SwiftDialog (Dialog) is intentionally excluded
-# as we launch it ourselves and it does not block osascript.
+# Returns true if a fullscreen enrolment tool is running. It already shows
+# progress, and any dialog of ours would sit hidden behind it, so we stay silent.
+# Note: Jamf Setup Manager's process is "Setup Manager" (com.jamf.setupmanager),
+# NOT "JamfSetupManager" - the old check never matched.
 is_overlay_running() {
+    pgrep -x "Setup Manager" &>/dev/null || \
+    pgrep -f '/Setup Manager\.app/Contents/MacOS/' &>/dev/null || \
     pgrep -x "DEPNotify" &>/dev/null || \
-    pgrep -x "JamfSetupManager" &>/dev/null || \
     pgrep -x "IBM Notifier" &>/dev/null
 }
 
 # --- Quit Office apps gracefully then force ----------------------------------
+# "process name|bundle id|display name"
+# The process name is the app's CFBundleExecutable - new Teams runs as "MSTeams",
+# so matching "Microsoft Teams" never found it.
 OFFICE_APPS=(
-    "Microsoft Word"
-    "Microsoft Excel"
-    "Microsoft PowerPoint"
-    "Microsoft Outlook"
-    "Microsoft Teams"
-    "Microsoft OneNote"
+    "Microsoft Word|com.microsoft.Word|Microsoft Word"
+    "Microsoft Excel|com.microsoft.Excel|Microsoft Excel"
+    "Microsoft PowerPoint|com.microsoft.Powerpoint|Microsoft PowerPoint"
+    "Microsoft Outlook|com.microsoft.Outlook|Microsoft Outlook"
+    "Microsoft OneNote|com.microsoft.onenote.mac|Microsoft OneNote"
+    "MSTeams|com.microsoft.teams2|Microsoft Teams"
+    "Microsoft Teams classic|com.microsoft.teams|Microsoft Teams classic"
 )
 
-quit_office_apps() {
-    local running=()
+# Seconds the "please close Office" prompt waits before carrying on anyway
+CLOSE_PROMPT_TIMEOUT=300
 
-    for app in "${OFFICE_APPS[@]}"; do
-        if pgrep -ix "$app" &>/dev/null; then
-            running+=("$app")
+office_running() {
+    local entry proc
+    for entry in "${OFFICE_APPS[@]}"; do
+        proc="${entry%%|*}"
+        if pgrep -x "$proc" &>/dev/null; then
+            echo "$entry"
         fi
     done
+}
+
+quit_office_apps() {
+    local running=() entry proc rest bid name
+
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] && running+=("$entry")
+    done < <(office_running)
 
     [[ ${#running[@]} -eq 0 ]] && return 0
 
-    # Show close prompt only if user is present AND no fullscreen overlay
+    # Show close prompt only if user is present AND no fullscreen overlay.
+    # Runs as the user (root can't reliably show dialogs in their session) and
+    # gives up after CLOSE_PROMPT_TIMEOUT so an unattended Mac never hangs here.
     if has_user && ! is_overlay_running; then
-        APP_LIST=$(printf '• %s\n' "${running[@]}")
+        local app_list=""
+        for entry in "${running[@]}"; do
+            name="${entry##*|}"
+            app_list="${app_list}- ${name}"$'\n'
+        done
         dialog_update "progresstext: Waiting for you to close Office apps..."
 
-        /usr/bin/osascript <<EOF
+        run_as_user /usr/bin/osascript <<EOF &>/dev/null || true
 display dialog "The following Microsoft apps are open and must be closed before installation:
 
-${APP_LIST}
-
+${app_list}
 Please save your work and quit them, then click OK to continue." \
     buttons {"OK"} default button "OK" \
-    with title "Microsoft Office Installer"
+    with title "Microsoft Office Installer" \
+    giving up after ${CLOSE_PROMPT_TIMEOUT}
 EOF
     else
         echo "INFO: Overlay active or no console user - skipping close prompt, quitting silently" >&2
     fi
 
-    # Graceful quit via osascript
-    for app in "${running[@]}"; do
-        echo "INFO: Requesting graceful quit of $app" >&2
-        /usr/bin/osascript -e "tell application \"$app\" to quit" &>/dev/null || true
+    # Graceful quit, sent from the user's session and addressed by bundle id
+    for entry in "${running[@]}"; do
+        proc="${entry%%|*}"; rest="${entry#*|}"; bid="${rest%%|*}"; name="${entry##*|}"
+        pgrep -x "$proc" &>/dev/null || continue
+        echo "INFO: Requesting graceful quit of $name" >&2
+        run_as_user /usr/bin/osascript -e "tell application id \"$bid\" to quit" &>/dev/null || true
     done
 
     # Wait up to 15 seconds for graceful close
-    local wait=0
-    while [[ $wait -lt 15 ]]; do
-        local still_running=false
-        for app in "${running[@]}"; do
-            if pgrep -ix "$app" &>/dev/null; then
-                still_running=true
-                break
-            fi
-        done
-        [[ "$still_running" == false ]] && break
+    local waited=0
+    while [[ $waited -lt 15 ]]; do
+        [[ -z "$(office_running)" ]] && break
         sleep 1
-        (( wait++ ))
+        waited=$((waited + 1))   # not (( waited++ )): returns 1 at 0, which kills set -e under bash 4.1+
     done
 
-    # Force kill anything still open
-    for app in "${running[@]}"; do
-        if pgrep -ix "$app" &>/dev/null; then
-            echo "INFO: Force killing $app" >&2
-            pkill -9 -ix "$app" &>/dev/null || true
+    # Ask nicely once more with SIGTERM, then force kill anything still open
+    for entry in "${running[@]}"; do
+        proc="${entry%%|*}"; name="${entry##*|}"
+        if pgrep -x "$proc" &>/dev/null; then
+            echo "INFO: $name did not quit - terminating" >&2
+            pkill -x "$proc" &>/dev/null || true
+        fi
+    done
+    sleep 3
+    for entry in "${running[@]}"; do
+        proc="${entry%%|*}"; name="${entry##*|}"
+        if pgrep -x "$proc" &>/dev/null; then
+            echo "INFO: Force killing $name" >&2
+            pkill -9 -x "$proc" &>/dev/null || true
         fi
     done
 }
@@ -483,7 +518,11 @@ trap cleanup EXIT
 mkdir -p "$WORK_DIR"
 
 # --- Install SwiftDialog if needed -------------------------------------------
-if [[ ! -x "$DIALOG_BIN" ]]; then
+# Not while Setup Manager / DEPNotify / IBM Notifier is on screen: they already
+# show progress, and our windows would only sit behind them.
+if is_overlay_running; then
+    echo "INFO: Enrolment tool on screen - running without SwiftDialog" >&2
+elif [[ ! -x "$DIALOG_BIN" ]]; then
     install_swiftdialog || echo "WARNING: SwiftDialog unavailable - continuing without GUI" >&2
 fi
 
@@ -568,7 +607,7 @@ elif [[ "$OS_MAJOR" -eq 11 ]]; then
     fi
     SERIALIZER="$SERIALIZER_2021_SRC"
 
-# macOS 10 Catalina and older — unsupported -----------------------------------
+# macOS 10 Catalina and older - unsupported -----------------------------------
 else
     echo "ERROR: macOS $OS_MAJOR is unsupported. Minimum supported version is macOS 11 Big Sur." >&2
     notify "macOS version is unsupported. Minimum supported version is macOS 11 Big Sur."
