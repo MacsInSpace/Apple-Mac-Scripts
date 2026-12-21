@@ -38,6 +38,16 @@
 #   it requires System Settings confirmation and cannot be used silently.
 #   The Microsoft Office CDN pkg and SwiftDialog are both signed/notarised
 #   and do not require Gatekeeper to be disabled.
+#
+# Jamf parameters (all optional; blank keeps the defaults below):
+#   $4  Include Teams: true | false            (default true)
+#   $5  Ask the user about Teams: true | false (default true)
+#   $6  Apply volume licence (serializer): true | false (default true;
+#       false = users sign in with their Microsoft 365 account)
+#
+# Changed: 2026-12-21 CH - Jamf parameters 4-6; Office and serializer packages
+#   must be signed by Microsoft (team UBF8T346G9) before install; MOFA lookup
+#   failure now reports its error instead of exiting silently under set -e.
 # =============================================================================
 
 set -euo pipefail
@@ -52,6 +62,19 @@ ALLOW_TEAMS_OVERRIDE=true
 
 # Seconds before the Teams prompt auto-dismisses and uses the default
 TEAMS_PROMPT_TIMEOUT=15
+
+# Apply the volume licence serializer after install
+APPLY_SERIALIZER=true
+
+# Jamf passes "/" computername username first; parameters 4-6 override the above
+if [[ "${1:-}" == "/" ]]; then
+    [[ "${4:-}" == "true" || "${4:-}" == "false" ]] && INCLUDE_TEAMS_DEFAULT="$4"
+    [[ "${5:-}" == "true" || "${5:-}" == "false" ]] && ALLOW_TEAMS_OVERRIDE="$5"
+    [[ "${6:-}" == "true" || "${6:-}" == "false" ]] && APPLY_SERIALIZER="$6"
+fi
+
+# Microsoft's Apple Developer Team ID - packages must be signed by it
+MICROSOFT_TEAM_ID="UBF8T346G9"
 
 WORK_DIR="/private/var/tmp/ms_office_install"
 
@@ -279,9 +302,18 @@ get_url_for_version() {
         | grep -A10 "\"version\": \"${version_prefix}" \
         | grep "\"${field}\"" \
         | grep -o 'https://[^"]*' \
-        | head -n 1)
+        | head -n 1) || true
 
     echo "$url"
+}
+
+# --- Package signature check -----------------------------------------------
+# True when the package is signed by a Developer ID Installer certificate for
+# the given team and the signature is valid.
+pkg_signed_by() {
+    local sig
+    sig=$(pkgutil --check-signature "$1" 2>&1) || return 1
+    printf '%s\n' "$sig" | grep -q "Developer ID Installer: .*($2)"
 }
 
 # --- Human-readable byte sizes -----------------------------------------------
@@ -638,6 +670,11 @@ if ! download_office_pkg; then
 fi
 
 # --- Install Office ----------------------------------------------------------
+if ! pkg_signed_by "$OFFICE_PKG" "$MICROSOFT_TEAM_ID"; then
+    echo "ERROR: Office package is not signed by Microsoft ($MICROSOFT_TEAM_ID) - not installing" >&2
+    exit 1
+fi
+
 notify "Installing Office $VERSION - this may take a while..." 4
 
 if ! installer -pkg "$OFFICE_PKG" -target /; then
@@ -649,7 +686,13 @@ fi
 # --- Apply VL Serializer (optional) ------------------------------------------
 SERIALIZER_DEST="$WORK_DIR/serializer.pkg"
 
-if fetch_serializer "$SERIALIZER" "$SERIALIZER_DEST"; then
+if [[ "$APPLY_SERIALIZER" != true ]]; then
+    echo "INFO: Volume licence turned off - users sign in to activate" >&2
+elif fetch_serializer "$SERIALIZER" "$SERIALIZER_DEST"; then
+    if ! pkg_signed_by "$SERIALIZER_DEST" "$MICROSOFT_TEAM_ID"; then
+        echo "ERROR: Serializer package is not signed by Microsoft ($MICROSOFT_TEAM_ID) - not installing" >&2
+        exit 1
+    fi
     notify "Applying Volume Licence..." 5
     if ! installer -pkg "$SERIALIZER_DEST" -target /; then
         echo "ERROR: VL Serializer failed" >&2
